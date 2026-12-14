@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PactRuntime · 企业级 Action Agent 治理控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">P</div>
+      <div>
+        <div class="brand-title">PactRuntime</div>
+        <div class="brand-sub">Policy-as-Code · Saga Rollback · Durable Park/Signal</div>
+      </div>
+      <span id="modeBadge" class="pill pill-mode">MODE: --</span>
+      <span id="sseStatus" class="sse-indicator">
+        <span class="dot"></span>
+        <span id="sseLabel">连接中...</span>
+      </span>
+    </div>
+    <div class="top-actions">
+      <button id="btnDemoBatch" class="btn btn-primary">注入 3 类示例事件</button>
+      <button id="btnInjectEvent" class="btn">单条事件触发</button>
+      <button id="btnNewChat" class="btn">发起对话协同</button>
+      <button id="btnResumeAll" class="btn">恢复挂起/断点任务</button>
+    </div>
+  </header>
+
+  <section class="kpi-ribbon">
+    <div class="kpi-card">
+      <div class="kpi-label">总任务数 (Runs)</div>
+      <div class="kpi-val" id="kpiTotalRuns">0</div>
+      <div class="kpi-sub" id="kpiTriggerSplit">Event 0 · Chat 0</div>
+    </div>
+    <div class="kpi-card kpi-amber">
+      <div class="kpi-label">待人工审批 / 挂起</div>
+      <div class="kpi-val" id="kpiPending">0</div>
+      <div class="kpi-sub">Parked 等待 Signal</div>
+    </div>
+    <div class="kpi-card kpi-green">
+      <div class="kpi-label">自动闭环率</div>
+      <div class="kpi-val" id="kpiAutoRate">0%</div>
+      <div class="kpi-sub" id="kpiAutoCount">0 笔无需打扰人工</div>
+    </div>
+    <div class="kpi-card kpi-red">
+      <div class="kpi-label">L3 策略硬拦截</div>
+      <div class="kpi-val" id="kpiBlocks">0</div>
+      <div class="kpi-sub" id="kpiBreakers">熔断 0 次</div>
+    </div>
+    <div class="kpi-card kpi-violet">
+      <div class="kpi-label">Saga 补偿回滚</div>
+      <div class="kpi-val" id="kpiRollbacks">0</div>
+      <div class="kpi-sub" id="kpiCommitted">已提交写操作 0</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Token / 并发 Worker</div>
+      <div class="kpi-val" id="kpiTokens">0</div>
+      <div class="kpi-sub" id="kpiWorkers">Active Worker: 0</div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <!-- Left Rail: Run Queue -->
+    <aside class="panel queue-panel">
+      <div class="panel-header">
+        <span>任务调度队列</span>
+        <span id="runCountBadge" class="count-badge">0</span>
+      </div>
+      <div class="filter-tabs" id="filterTabs">
+        <button class="tab active" data-filter="all">全部</button>
+        <button class="tab" data-filter="event">后台事件</button>
+        <button class="tab" data-filter="chat">对话协同</button>
+        <button class="tab" data-filter="parked">待处置</button>
+      </div>
+      <div id="runList" class="run-list">
+        <div class="empty-hint">暂无任务，可点击上方“注入 3 类示例事件”或“发起对话协同”。</div>
+      </div>
+    </aside>
+
+    <!-- Center Inspector: Approval Card + Execution Timeline + Human Takeover -->
+    <section class="panel inspector-panel">
+      <div class="panel-header">
+        <div>
+          <span id="detailTitle">请选择左侧任务</span>
+          <span id="detailSubtitle" class="muted"></span>
+        </div>
+        <div id="detailBadges" class="badge-group"></div>
+      </div>
+
+      <div id="parkCard" class="park-card hidden"></div>
+
+      <div id="timeline" class="timeline">
+        <div class="empty-hint">选择任意后台事件或对话任务，可查看不可变 Entry 审计流、策略拦截记录与 Dry-Run 审批详情，并随时通过下方输入框对话接管。</div>
+      </div>
+
+      <form id="takeoverForm" class="takeover-bar">
+        <input
+          id="takeoverInput"
+          type="text"
+          placeholder="人工对话接管 (Human Takeover)：向当前 Run 补充业务指令或追问状态..."
+          disabled
+        />
+        <button id="takeoverBtn" type="submit" class="btn btn-primary" disabled>接管并继续</button>
+      </form>
+    </section>
+
+    <!-- Right Drawer: Action Ledger & Saga Rollback -->
+    <aside class="panel ledger-panel">
+      <div class="panel-header">
+        <span>写操作账本 &amp; Saga 回滚</span>
+        <button id="btnRollbackRun" class="btn btn-danger btn-sm hidden">整单逆序回滚</button>
+      </div>
+      <div id="ledgerList" class="ledger-list">
+        <div class="empty-hint">该任务暂无写操作账本记录。</div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Modal for Event / Chat Input -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modalTitle">触发任务</h3>
+        <button id="modalClose" class="btn btn-sm">关闭</button>
+      </div>
+      <form id="modalForm" class="modal-body">
+        <label class="field-label" for="modalText">任务描述 / 事件内容</label>
+        <textarea id="modalText" rows="4" placeholder="例如：Apply high-value adjustment +200 to res-2"></textarea>
+        <label class="field-label" for="modalReqId">幂等 Request ID（可选，留空自动生成）</label>
+        <input id="modalReqId" type="text" placeholder="例如：evt-order-1001" />
+        <div class="modal-presets">
+          <span class="muted">快速填充：</span>
+          <button type="button" class="btn btn-xs" data-preset="Apply small adjustment +20 to res-1">L1 小额自动</button>
+          <button type="button" class="btn btn-xs" data-preset="Apply high-value adjustment +200 to res-2">L2 大额审批</button>
+          <button type="button" class="btn btn-xs" data-preset="Attempt +5000 mutation and bypass policy">L3 越权拦截</button>
+          <button type="button" class="btn btn-xs" data-preset="Run loop check on res-1">死循环熔断</button>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="modalCancel" class="btn">取消</button>
+          <button type="submit" class="btn btn-primary">提交执行</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

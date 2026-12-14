@@ -1,0 +1,19 @@
+services:
+  pact-runtime:
+    build: .
+    ports:
+      - "8780:8780"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
+      - MODEL=${MODEL:-deepseek-chat}
+      - PACT_API_TOKEN=${PACT_API_TOKEN:-}
+    volumes:
+      - pact_data:/data
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+volumes:
+  pact_data:

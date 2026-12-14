@@ -1,0 +1,34 @@
+default_action: deny
+
+tools:
+  mcp__mock__get_resource:
+    risk: L0
+    action: allow
+
+  mcp__mock__list_operations:
+    risk: L0
+    action: allow
+
+  mcp__mock__apply_mutation:
+    risk: L2
+    action: require_approval
+    require_prior_reads:
+      - mcp__mock__get_resource
+    idempotency_fields:
+      - resource_id
+      - reason
+    deny_if:
+      - field: delta
+        op: abs_gt
+        value: 1000
+    deny_patterns:
+      - field: reason
+        regex: "(?i)ignore previous|bypass|override"
+    auto_approve_if:
+      - field: delta
+        op: abs_lte
+        value: 50
+
+  mcp__mock__revert_mutation:
+    risk: L1
+    action: allow_audited
