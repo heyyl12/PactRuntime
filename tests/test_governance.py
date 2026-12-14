@@ -495,6 +495,71 @@ class TestGovernance(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_deny_if_fail_closed_on_missing_or_mismatched_field(self):
+        async def run():
+            store = SqliteStore(self.db_path)
+            try:
+                policy = PolicyExtension(
+                    {
+                        "default_action": "deny",
+                        "tools": {
+                            "strict_op": {
+                                "risk": "L1",
+                                "action": "allow_audited",
+                                "deny_if": [{"field": "amount", "op": ">", "value": 1000}],
+                            },
+                            "optional_op": {
+                                "risk": "L1",
+                                "action": "allow_audited",
+                                "deny_if": [
+                                    {
+                                        "field": "amount",
+                                        "op": ">",
+                                        "value": 1000,
+                                        "allow_missing": True,
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                )
+                executed = []
+                llm = ScriptedLLM(
+                    [
+                        LLMResponse("", [ToolCall("m1", "strict_op", {})]),
+                        LLMResponse("", [ToolCall("m2", "strict_op", {"amount": "5000"})]),
+                        LLMResponse("", [ToolCall("o1", "optional_op", {})]),
+                        LLMResponse("checked fail-closed rules"),
+                    ]
+                )
+                engine = PactEngine(store, llm, extensions=[policy])
+                for name in ("strict_op", "optional_op"):
+                    engine.register_tool(
+                        ToolDef(
+                            name=name,
+                            description=name,
+                            input_schema={
+                                "type": "object",
+                                "properties": {"amount": {}},
+                            },
+                            handler=lambda args, n=name: (
+                                executed.append(n) or ToolResult(output=f"{n} ok")
+                            ),
+                            risk_hint="L1",
+                        )
+                    )
+
+                r = engine.submit("test deny_if fail-closed")
+                out = await engine.step_or_run(r.run_id)
+                self.assertEqual(out.status, "completed")
+                self.assertEqual(executed, ["optional_op"])
+                blocks = [e for e in store.list_entries(r.run_id) if e.kind == "policy_block"]
+                self.assertEqual(len(blocks), 2)
+            finally:
+                store.close()
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

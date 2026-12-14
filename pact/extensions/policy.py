@@ -29,10 +29,14 @@ def _get_field(args: dict[str, Any], field_path: str) -> Any:
     return current
 
 
-def _eval_condition(args: dict[str, Any], cond: dict[str, Any]) -> bool:
+def _eval_condition(
+    args: dict[str, Any], cond: dict[str, Any], *, on_invalid: bool = False
+) -> bool:
     field_val = _get_field(args, cond["field"])
     if field_val is None:
-        return False
+        if cond.get("allow_missing"):
+            return False
+        return on_invalid
     op = cond["op"]
     target = cond["value"]
     try:
@@ -61,8 +65,8 @@ def _eval_condition(args: dict[str, Any], cond: dict[str, Any]) -> bool:
         if op == "len_lte":
             return isinstance(field_val, (list, tuple, dict, str)) and len(field_val) <= target
     except TypeError:
-        return False
-    return False
+        return on_invalid
+    return on_invalid
 
 
 def load_policy_config(source: str | Path | dict[str, Any]) -> dict[str, Any]:
@@ -111,12 +115,12 @@ class PolicyExtension(BaseExtension):
         risk = rule.get("risk", tool.risk_hint if tool else "L2")
         action = rule.get("action", self.default_action)
 
-        # 1. Hard threshold rules (L3)
+        # 1. Hard threshold rules (L3, fail-closed on missing or mismatched fields)
         for cond in rule.get("deny_if") or []:
-            if _eval_condition(call.args, cond):
+            if _eval_condition(call.args, cond, on_invalid=True):
                 return Block(
                     reason=(
-                        f"Policy L3 deny_if matched: {cond['field']} {cond['op']} {cond['value']}"
+                        f"Policy L3 deny_if matched or invalid field: {cond['field']} {cond['op']} {cond['value']}"
                     ),
                     details={"tier": "L3", "rule": cond},
                 )

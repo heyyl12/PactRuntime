@@ -51,7 +51,7 @@ PactRuntime 是一个面向动作执行型（Action Agent）大模型的持久�
 | **微内核与存储** | `request_id` 幂等提交、崩溃恢复、`Park/Signal` 调度、父子任务信号回传、OpenAI/Anthropic 双协议客户端、出站脱敏 | [types.py](pact/runtime/types.py)、[store.py](pact/runtime/store.py)、[engine.py](pact/runtime/engine.py)、[llm.py](pact/runtime/llm.py)、[redaction.py](pact/runtime/redaction.py) |
 | **策略门禁扩展** | YAML/JSON/TOML 声明式规则（`L0`-`L3` 分级、`deny_if` 阈值、`deny_patterns` 正则、`require_prior_reads` 先查后改、`auto_approve_if` 动态降级、`require_dry_run` 强制预演） | [policy.py](pact/extensions/policy.py)、[mock_policy.yaml](pact/plugins/mock_policy.yaml) |
 | **Saga 与账本扩展** | 规范化 SHA-256 幂等键去重、审批前自动 `dry_run` Diff 预览、单步及整单逆序补偿调用 | [saga.py](pact/extensions/saga.py) |
-| **熔断与预算扩展** | 滑动窗口识别重复调用及连续报错（首次注入纠偏提示，二次触发硬挂起或终止），强限制步数、Token 与写操作次数上限 | [breaker.py](pact/extensions/breaker.py) |
+| **熔断与预算扩展** | 按当前交互段统计重复调用及连续报错（人工接管后重置分段；首次注入纠偏提示，二次触发硬挂起或终止），强限制步数、Token 与写操作次数上限 | [breaker.py](pact/extensions/breaker.py) |
 | **域知识与 SOP 扩展** | 按业务域隔离加载 Markdown SOP（`load_skill`），基于 SQLite FTS5 BM25 索引中英文混合分词检索制度文档（`search_knowledge`） | [knowledge.py](pact/extensions/knowledge.py) |
 | **Worker 与控制台服务** | 并发事件 Worker 池、SSE 实时推送、Trace 查询接口、Token 鉴权、健康探针与零前端构建依赖的治理控制台 | [worker.py](pact/server/worker.py)、[app.py](pact/server/app.py)、[demo_llm.py](pact/server/demo_llm.py)、[web/](pact/server/web/index.html) |
 
