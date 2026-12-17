@@ -11,6 +11,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from ..stdio import error as _err, ok as _ok, serve
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from stdio import error as _err, ok as _ok, serve
+
 
 def _init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(
@@ -104,9 +110,9 @@ def _handle_tool_call(conn: sqlite3.Connection, name: str, args: dict[str, Any])
             "SELECT resource_id, value, status FROM resources WHERE resource_id = ?", (rid,)
         ).fetchone()
         if row is None:
-            return {"isError": True, "content": [{"type": "text", "text": f"Resource {rid} not found"}]}
+            return _err(f"Resource {rid} not found")
         data = {"resource_id": row["resource_id"], "value": row["value"], "status": row["status"]}
-        return {"content": [{"type": "text", "text": json.dumps(data)}], "structuredContent": data}
+        return _ok(data)
 
     if name == "list_operations":
         rid = args["resource_id"]
@@ -125,7 +131,7 @@ def _handle_tool_call(conn: sqlite3.Connection, name: str, args: dict[str, Any])
 
         row = conn.execute("SELECT value, status FROM resources WHERE resource_id = ?", (rid,)).fetchone()
         if row is None:
-            return {"isError": True, "content": [{"type": "text", "text": f"Resource {rid} not found"}]}
+            return _err(f"Resource {rid} not found")
         before_val = float(row["value"])
         after_val = before_val + delta
 
@@ -138,18 +144,11 @@ def _handle_tool_call(conn: sqlite3.Connection, name: str, args: dict[str, Any])
                 "delta": delta,
                 "reason": reason,
             }
-            return {
-                "content": [{"type": "text", "text": json.dumps(preview)}],
-                "structuredContent": preview,
-                "_meta": {"before_snapshot": {"resource_id": rid, "value": before_val}},
-            }
+            return _ok(preview, meta={"before_snapshot": {"resource_id": rid, "value": before_val}})
 
         fail_reason = os.environ.get("MOCK_FAIL_ON_REASON")
         if fail_reason and reason == fail_reason:
-            return {
-                "isError": True,
-                "content": [{"type": "text", "text": f"Injected fault for reason={reason}"}],
-            }
+            return _err(f"Injected fault for reason={reason}", injected=True)
 
         op_id = f"op_{uuid.uuid4().hex[:10]}"
         conn.execute("UPDATE resources SET value = ? WHERE resource_id = ?", (after_val, rid))
@@ -157,7 +156,6 @@ def _handle_tool_call(conn: sqlite3.Connection, name: str, args: dict[str, Any])
             "INSERT INTO operations (operation_id, resource_id, delta, before_value, after_value, reason, reverted, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
             (op_id, rid, delta, before_val, after_val, reason, time.time()),
         )
-        conn.commit()
         payload = {
             "operation_id": op_id,
             "resource_id": rid,
@@ -166,30 +164,25 @@ def _handle_tool_call(conn: sqlite3.Connection, name: str, args: dict[str, Any])
             "compensate_tool": "mcp__mock__revert_mutation",
             "compensate_args": {"operation_id": op_id},
         }
-        return {
-            "content": [{"type": "text", "text": json.dumps(payload)}],
-            "structuredContent": payload,
-            "_meta": {
-                "before_snapshot": {"resource_id": rid, "value": before_val},
-                "compensate_tool": "mcp__mock__revert_mutation",
-                "compensate_args": {"operation_id": op_id},
-            },
-        }
+        return _ok(payload, meta={
+            "before_snapshot": {"resource_id": rid, "value": before_val},
+            "compensate_tool": payload["compensate_tool"],
+            "compensate_args": payload["compensate_args"],
+        })
 
     if name == "revert_mutation":
         op_id = args["operation_id"]
         op = conn.execute("SELECT * FROM operations WHERE operation_id = ?", (op_id,)).fetchone()
         if op is None:
-            return {"isError": True, "content": [{"type": "text", "text": f"Operation {op_id} not found"}]}
+            return _err(f"Operation {op_id} not found")
         if op["reverted"]:
             data = {"operation_id": op_id, "already_reverted": True, "restored_value": op["before_value"]}
-            return {"content": [{"type": "text", "text": json.dumps(data)}], "structuredContent": data}
+            return _ok(data)
         conn.execute(
             "UPDATE resources SET value = value - ? WHERE resource_id = ?",
             (op["delta"], op["resource_id"]),
         )
         conn.execute("UPDATE operations SET reverted = 1 WHERE operation_id = ?", (op_id,))
-        conn.commit()
         row = conn.execute("SELECT value FROM resources WHERE resource_id = ?", (op["resource_id"],)).fetchone()
         data = {
             "operation_id": op_id,
@@ -197,9 +190,9 @@ def _handle_tool_call(conn: sqlite3.Connection, name: str, args: dict[str, Any])
             "resource_id": op["resource_id"],
             "restored_value": float(row["value"]),
         }
-        return {"content": [{"type": "text", "text": json.dumps(data)}], "structuredContent": data}
+        return _ok(data)
 
-    return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
+    return _err(f"Unknown tool: {name}")
 
 
 def main() -> None:
@@ -213,49 +206,7 @@ def main() -> None:
     conn.row_factory = sqlite3.Row
     _init_db(conn)
 
-    try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            method = req.get("method")
-            req_id = req.get("id")
-            params = req.get("params") or {}
-
-            if method == "notifications/initialized" or req_id is None:
-                continue
-
-            if method == "initialize":
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "mock-business-mcp", "version": "0.1.0"},
-                    },
-                }
-            elif method == "tools/list":
-                resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}}
-            elif method == "tools/call":
-                result = _handle_tool_call(
-                    conn, params.get("name", ""), dict(params.get("arguments") or {})
-                )
-                resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
-            else:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-    finally:
-        conn.close()
+    serve("mock-business-mcp", TOOLS_SPEC, conn, lambda name, args: _handle_tool_call(conn, name, args))
 
 
 if __name__ == "__main__":

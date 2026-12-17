@@ -1,0 +1,2 @@
+# Upstream reads policy and task data from the checkout. Keep the editable install.
+-e git+https://github.com/sierra-research/tau-bench.git@59a200c6d575d595120f1cb70fea53cef0632f6b#egg=tau_bench

@@ -24,6 +24,10 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["pact*"]
 
+[tool.setuptools.package-data]
+"pact.plugins" = ["*/policy.yaml", "*/knowledge/*.md", "*/skills/*.md"]
+"pact.server" = ["web/*.html", "web/*.js", "web/*.css"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

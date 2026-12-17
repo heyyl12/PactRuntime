@@ -1,6 +1,10 @@
 default_action: deny
 
 tools:
+  search_tools:
+    risk: L0
+    action: allow
+
   mcp__mock__get_resource:
     risk: L0
     action: allow
@@ -13,7 +17,7 @@ tools:
     risk: L2
     action: require_approval
     require_prior_reads:
-      - mcp__mock__get_resource
+      mcp__mock__get_resource: {resource_id: resource_id}
     idempotency_fields:
       - resource_id
       - reason

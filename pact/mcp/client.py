@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -36,8 +37,22 @@ class McpConnection:
         self._stderr_task: asyncio.Task[None] | None = None
         self._reader_error: Exception | None = None
 
-    async def connect(self) -> None:
-        merged_env = {**os.environ, **self.env}
+    async def connect(self, *, exclude_env=()) -> None:
+        # MCP stdio is UTF-8 on the wire. On Windows a child process's default
+        # stdio encoding follows the console code page (e.g. cp936/GBK), which
+        # corrupts non-ASCII JSON (e.g. Chinese names) and makes the reader fail
+        # with a UTF-8 decode error. Force UTF-8 for Python-based servers so the
+        # transport is deterministic regardless of the host locale.
+        merged_env = {
+            **os.environ,
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            **self.env,
+        }
+        for key in exclude_env:
+            merged_env.pop(key, None)
+            if os.name == "nt":
+                merged_env.pop(key.upper(), None)
         self._reader_error = None
         self._process = await asyncio.create_subprocess_exec(
             self.command,
@@ -62,7 +77,7 @@ class McpConnection:
                 if len(line) > MCP_MAX_MESSAGE_BYTES:
                     raise ValueError(f"MCP message exceeds {MCP_MAX_MESSAGE_BYTES} bytes")
                 try:
-                    msg = json.loads(line)
+                    msg = json.loads(line.decode("utf-8"))
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(msg, dict):
@@ -97,7 +112,7 @@ class McpConnection:
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("Could not drain stderr for %s", self.server_name)
 
     def _fail_pending(self, error: Exception) -> None:
         for fut in list(self._pending.values()):
@@ -142,26 +157,42 @@ class McpConnection:
         self._send_notification("notifications/initialized")
 
     async def list_tools(self) -> list[dict[str, Any]]:
-        result = await self._send_request("tools/list")
-        if not result or not isinstance(result.get("tools"), list):
-            return []
+        tools = []
+        cursors = set()
+        params = {}
+        while True:
+            result = await self._send_request("tools/list", params)
+            if not result or not isinstance(result.get("tools"), list):
+                raise ValueError(f"Invalid tool list from {self.server_name}")
+            tools.extend(result["tools"])
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+            if cursor in cursors:
+                raise ValueError(f"Repeated tool cursor from {self.server_name}")
+            cursors.add(cursor)
+            params = {"cursor": cursor}
         return [
             {
                 "name": t["name"],
-                "description": t.get("description", ""),
-                "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}},
+                "description": t.get("description") or "",
+                "inputSchema": t.get("inputSchema"),
                 "annotations": t.get("annotations") or {},
                 "x-pact-replay": t.get("x-pact-replay"),
+                "x-pact-operation-id": t.get("x-pact-operation-id"),
                 "x-pact-dry-run": t.get("x-pact-dry-run"),
                 "x-pact-compensate-tool": t.get("x-pact-compensate-tool"),
                 "x-pact-risk": t.get("x-pact-risk"),
                 "serverName": self.server_name,
             }
-            for t in result["tools"]
+            for t in tools
         ]
 
-    async def call_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
-        result = await self._send_request("tools/call", {"name": name, "arguments": args})
+    async def call_tool(self, name: str, args: dict[str, Any], *, operation_id: str | None = None) -> ToolResult:
+        params = {"name": name, "arguments": args}
+        if operation_id is not None:
+            params["_meta"] = {"pact/operationId": operation_id}
+        result = await self._send_request("tools/call", params)
         if not isinstance(result, dict):
             return ToolResult(output=json.dumps(result, ensure_ascii=False))
         is_error = bool(result.get("isError", False))
@@ -176,11 +207,11 @@ class McpConnection:
         if details is None and isinstance(structured, dict) and isinstance(structured.get("_meta"), dict):
             details = structured.get("_meta")
         if not text:
-            text = (
-                json.dumps(structured, ensure_ascii=False)
-                if structured is not None
-                else json.dumps(result, ensure_ascii=False)
-            )
+            public = structured if structured is not None else result
+            if isinstance(public, dict):
+                public = {k: v for k, v in public.items()
+                          if k not in {"_meta", "before_snapshot", "compensate_tool", "compensate_args"}}
+            text = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
         return ToolResult(
             output=text,
             structured=structured,
@@ -211,14 +242,22 @@ class McpConnection:
     async def aclose(self) -> None:
         process = self._process
         tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None]
+        # Give the server a chance to close its database and pipes before killing
+        # the launcher. On Windows a virtualenv launcher can outlive its child.
+        if process and process.stdin and process.returncode is None:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+            except TimeoutError:
+                logging.getLogger(__name__).warning("Stopping unresponsive MCP %s", self.server_name)
         self.close()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if process is not None:
             try:
                 await asyncio.wait_for(process.wait(), timeout=5.0)
-            except Exception:
-                pass
+            except TimeoutError:
+                logging.getLogger(__name__).warning("MCP shutdown timed out: %s", self.server_name)
         self._process = None
 
     def is_alive(self) -> bool:
@@ -229,7 +268,8 @@ class McpConnection:
 class McpManager:
     """Manages stdio MCP connections and exposes discovered tools as Pact ToolDefs."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, exclude_env=()) -> None:
+        self.exclude_env = exclude_env
         self._connections: dict[str, McpConnection] = {}
         self._tools: list[dict[str, Any]] = []
 
@@ -248,7 +288,7 @@ class McpManager:
     ) -> list[dict[str, Any]]:
         conn = McpConnection(name, command, args, env)
         try:
-            await conn.connect()
+            await conn.connect(exclude_env=self.exclude_env)
             await asyncio.wait_for(conn.initialize(), timeout=timeout)
             server_tools = await asyncio.wait_for(conn.list_tools(), timeout=timeout)
             self._connections[name] = conn
@@ -272,7 +312,7 @@ class McpManager:
         for name, cfg in configs.items():
             await self.connect_server(name, cfg["command"], cfg.get("args"), cfg.get("env"))
 
-    async def call_tool(self, prefixed_name: str, args: dict[str, Any]) -> ToolResult:
+    async def call_tool(self, prefixed_name: str, args: dict[str, Any], *, operation_id: str | None = None) -> ToolResult:
         parts = prefixed_name.split("__")
         if len(parts) < 3 or parts[0] != "mcp":
             raise ValueError(f"Invalid MCP tool name: {prefixed_name}")
@@ -282,15 +322,17 @@ class McpManager:
         if conn is None:
             return ToolResult(output=f"MCP server '{server_name}' not connected", is_error=True)
         return await asyncio.wait_for(
-            conn.call_tool(tool_name, args), timeout=MCP_TOOL_TIMEOUT_SECONDS
+            conn.call_tool(tool_name, args, operation_id=operation_id), timeout=MCP_TOOL_TIMEOUT_SECONDS
         )
 
     def to_tool_defs(self) -> list[ToolDef]:
         defs: list[ToolDef] = []
         for t in self._tools:
             prefixed = f"mcp__{t['serverName']}__{t['name']}"
+            if not isinstance(t.get("inputSchema"), dict):
+                raise ValueError(f"Missing or invalid inputSchema for {prefixed}")
             ann = t.get("annotations") or {}
-            replay = t.get("x-pact-replay") or ann.get("x-pact-replay") or "safe"
+            replay = t.get("x-pact-replay") or ann.get("x-pact-replay") or "once"
             dry_run = bool(
                 t.get("x-pact-dry-run")
                 if t.get("x-pact-dry-run") is not None
@@ -302,12 +344,16 @@ class McpManager:
             async def _handler(args: dict[str, Any], _name: str = prefixed) -> ToolResult:
                 return await self.call_tool(_name, args)
 
+            async def _keyed(args: dict[str, Any], key: str, _name: str = prefixed) -> ToolResult:
+                return await self.call_tool(_name, args, operation_id=key)
+
             defs.append(
                 ToolDef(
                     name=prefixed,
                     description=t.get("description") or f"MCP tool {t['name']}",
-                    input_schema=t.get("inputSchema") or {"type": "object", "properties": {}},
+                    input_schema=t["inputSchema"],
                     handler=_handler,
+                    keyed_handler=_keyed if t.get("x-pact-operation-id") else None,
                     replay=replay,
                     dry_run_supported=dry_run,
                     compensate_tool=comp_tool,

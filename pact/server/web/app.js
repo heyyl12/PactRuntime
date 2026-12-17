@@ -1,4 +1,7 @@
 const state = {
+  token: "",
+  actor: null,
+  permissions: [],
   runs: [],
   filter: "all",
   selectedRunId: null,
@@ -27,20 +30,36 @@ function prettyJson(obj) {
 }
 
 async function api(path, options = {}) {
+  const headers = { "Content-Type": "application/json" };
+  if (state.token) headers.Authorization = "Bearer " + state.token;
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
+    headers,
     ...options,
   });
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {status: res.status});
   }
   return data;
 }
 
 async function refreshMetrics() {
   const m = await api("/api/metrics");
-  el("modeBadge").textContent = `MODE: ${(m.mode || "demo").toUpperCase()} (${m.model || ""})`;
+  state.actor = m.actor;
+  state.memoryEnabled = m.memory_enabled;
+  state.permissions = m.permissions || [];
+  if (state.actor) {
+    el("signOut").textContent = `${m.workspace} · ${m.actor} · 退出`;
+    for (const id of ["btnResumeAll", "btnDemoBatch", "btnInjectEvent", "btnNewChat", "takeoverForm"]) {
+      el(id).classList.toggle("hidden", !state.permissions.includes("submit"));
+    }
+  }
+  el("modeBadge").textContent = `${m.scenario} · ${m.mode.toUpperCase()} (${m.model})`;
+  document.querySelectorAll("[data-preset]").forEach((btn, i) => {
+    btn.hidden = !m.examples[i];
+    btn.dataset.preset = m.examples[i] || "";
+  });
+  el("modalText").placeholder = m.examples[0];
   el("kpiTotalRuns").textContent = m.total_runs ?? 0;
   const evCnt = m.by_trigger?.event ?? 0;
   const chCnt = m.by_trigger?.chat ?? 0;
@@ -149,12 +168,16 @@ function renderDetail(detail) {
         <button class="btn btn-danger btn-sm" id="btnRejectPark">${isTurnPark ? "终止任务 (Halt)" : "拒绝动作 (Reject)"}</button>
       </div>
     `;
-    el("btnApprovePark").addEventListener("click", () =>
-      sendParkDecision(run.run_id, run.parked_signal_key, true, isTurnPark)
-    );
-    el("btnRejectPark").addEventListener("click", () =>
-      sendParkDecision(run.run_id, run.parked_signal_key, false, isTurnPark)
-    );
+    if (state.actor && !isTurnPark) {
+      parkCard.querySelector(".park-actions").textContent = "等待另一位有权限的成员审批";
+    } else {
+      el("btnApprovePark").addEventListener("click", () =>
+        sendParkDecision(run.run_id, run.parked_signal_key, true, isTurnPark)
+      );
+      el("btnRejectPark").addEventListener("click", () =>
+        sendParkDecision(run.run_id, run.parked_signal_key, false, isTurnPark)
+      );
+    }
   } else {
     parkCard.classList.add("hidden");
     parkCard.innerHTML = "";
@@ -172,6 +195,8 @@ function renderDetail(detail) {
         let body = "";
         if (e.kind === "user" || e.kind === "system_note") {
           body = `<div class="entry-body">${esc(c.text || "")}</div>`;
+        } else if (e.kind === "input_decision") {
+          body = `<div class="entry-body">意图 ${esc(c.intent || "unknown")} · ${esc(c.action)}</div>`;
         } else if (e.kind === "assistant") {
           const calls = (c.tool_calls || [])
             .map((tc) => `${tc.name}(${JSON.stringify(tc.args)})`)
@@ -186,7 +211,7 @@ function renderDetail(detail) {
             <div class="code-block">${esc(c.output || "")}</div>
           `;
         } else if (e.kind === "policy_block") {
-          body = `<div class="entry-body"><strong>[L3 Policy Block]</strong> ${esc(c.name)}: ${esc(c.reason)}</div>`;
+          body = `<div class="entry-body"><strong>[执行拦截]</strong> ${esc(c.name)}: ${esc(c.reason)}</div>`;
         } else {
           body = `<div class="code-block">${esc(prettyJson(c))}</div>`;
         }
@@ -206,21 +231,31 @@ function renderDetail(detail) {
 
   // Takeover bar enabled for any selected run
   el("takeoverInput").disabled = false;
-  el("takeoverBtn").disabled = false;
+  el("takeoverBtn").disabled = run.status === "running";
 
   // Action Ledger & Saga Rollback
-  const hasCommitted = actions.some((a) => a.status === "committed");
+  const canCompensate = (a) => (!state.actor || (state.permissions.includes("rollback") &&
+    !["queued", "running", "parked"].includes(run.status))) &&
+    ["committed", "rollback_failed"].includes(a.status) && a.comp_tool;
+  const hasCommitted = actions.some(canCompensate);
   const btnRbRun = el("btnRollbackRun");
   btnRbRun.classList.toggle("hidden", !hasCommitted);
   btnRbRun.onclick = () => triggerRollback(run.run_id, null);
 
   const ledger = el("ledgerList");
+  const statusLabels = {
+    committed: "已提交", rolled_back: "已回滚", rollback_failed: "回滚失败",
+    failed: "执行失败", uncertain: "待核实", parked: "待审批", approved: "已批准待执行",
+    rejected: "已拒绝", cancelled: "已取消", expired: "已过期", intent: "待确认结果",
+  };
+  el("actionProgress").textContent = Object.entries(detail.progress.counts)
+    .map(([status, count]) => `${statusLabels[status] || status} ${count}`).join(" · ");
   if (!actions.length) {
     ledger.innerHTML = `<div class="empty-hint">该任务暂无写操作账本记录。</div>`;
   } else {
     ledger.innerHTML = actions
       .map((a) => {
-        const canRb = a.status === "committed" && a.comp_tool;
+        const canRb = canCompensate(a);
         return `
           <div class="ledger-card">
             <div class="ledger-head">
@@ -232,7 +267,7 @@ function renderDetail(detail) {
             ${a.before_snapshot ? `<div class="code-block">Snapshot: ${esc(prettyJson(a.before_snapshot))}</div>` : ""}
             ${
               canRb
-                ? `<div style="margin-top:8px;"><button class="btn btn-danger btn-xs" data-rb-action="${a.id}">回滚此步 (${esc(a.comp_tool)})</button></div>`
+                ? `<div style="margin-top:8px;"><button class="btn btn-danger btn-xs" data-rb-action="${a.id}">${a.status === "rollback_failed" ? "重试补偿" : "回滚此步"} (${esc(a.comp_tool)})</button></div>`
                 : ""
             }
           </div>
@@ -265,7 +300,28 @@ async function triggerRollback(runId, actionId) {
 }
 
 async function refreshAll() {
-  await Promise.all([refreshMetrics(), refreshRuns()]);
+  await refreshMetrics();
+  if (state.permissions.includes("approve")) {
+    const {approvals} = await api("/api/approvals");
+    const panel = el("approvals");
+    panel.classList.toggle("hidden", !approvals.length);
+    panel.replaceChildren();
+    for (const item of approvals) {
+      const card = document.createElement("article");
+      card.className = "ledger-card";
+      card.innerHTML = `<strong>待我审批 · ${esc(item.applicant)} · ${esc(item.tool)}</strong>
+        <div class="code-block">${esc(prettyJson({args: item.args, diff: item.diff}))}</div>`;
+      for (const accept of [true, false]) {
+        const btn = document.createElement("button");
+        btn.className = "btn " + (accept ? "btn-success" : "btn-danger");
+        btn.textContent = accept ? "批准" : "拒绝";
+        btn.onclick = () => sendParkDecision(item.run_id, item.signal_key, accept, false);
+        card.append(btn);
+      }
+      panel.append(card);
+    }
+  }
+  await refreshRuns();
   if (state.selectedRunId) {
     await selectRun(state.selectedRunId);
   }
@@ -276,6 +332,10 @@ function openModal(mode) {
   el("modalTitle").textContent = mode === "event" ? "触发单条后台事件" : "发起对话协同任务";
   el("modalText").value = "";
   el("modalReqId").value = "";
+  el("modalSession").value = "";
+  for (const id of ["modalSession", "sessionField"]) {
+    el(id).classList.toggle("hidden", mode !== "chat" || !state.memoryEnabled);
+  }
   el("modalBackdrop").classList.remove("hidden");
 }
 
@@ -361,7 +421,7 @@ function bindUI() {
     } else {
       const res = await api("/api/chat", {
         method: "POST",
-        body: JSON.stringify({ text, request_id: reqId }),
+        body: JSON.stringify({ text, request_id: reqId, session_id: el("modalSession").value.trim() || undefined }),
       });
       newRunId = res.run?.run_id;
     }
@@ -384,6 +444,39 @@ function bindUI() {
   });
 }
 
-bindUI();
-connectSSE();
-refreshAll();
+async function startConsole() {
+  try {
+    await refreshAll();
+  } catch (err) {
+    if (err.status !== 401) throw err;
+    if (state.token) el("loginMessage").textContent = "令牌无效，请重新输入。";
+    state.token = "";
+    if (!el("signIn").open) el("signIn").showModal();
+    return;
+  }
+  el("signIn").close();
+  bindUI();
+  if (!state.token) return connectSSE();
+  el("signOut").classList.remove("hidden");
+  el("signOut").onclick = () => location.reload();
+  el("sseLabel").textContent = "每 5 秒刷新";
+  // Native EventSource cannot send a Bearer header. Keep tokens out of URLs.
+  async function poll() {
+    try {
+      await refreshAll();
+    } catch (err) {
+      if (err.status === 401) return location.reload();
+    }
+    setTimeout(poll, 5000);
+  }
+  setTimeout(poll, 5000);
+}
+
+el("signIn").oncancel = (event) => event.preventDefault();
+el("signInForm").onsubmit = (event) => {
+  event.preventDefault();
+  state.token = el("accessToken").value.trim();
+  el("accessToken").value = "";
+  startConsole();
+};
+startConsole();

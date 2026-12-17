@@ -7,6 +7,13 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <dialog id="signIn">
+    <form id="signInForm">
+      <label>个人访问令牌 <input type="password" id="accessToken" required autocomplete="off" /></label>
+      <button class="btn btn-primary">进入工作区</button>
+      <p class="muted" id="loginMessage">令牌只在当前页面使用，刷新后需重新输入。</p>
+    </form>
+  </dialog>
   <header class="topbar">
     <div class="brand">
       <div class="logo">P</div>
@@ -21,6 +28,7 @@
       </span>
     </div>
     <div class="top-actions">
+      <button id="signOut" class="btn hidden">退出</button>
       <button id="btnDemoBatch" class="btn btn-primary">注入 3 类示例事件</button>
       <button id="btnInjectEvent" class="btn">单条事件触发</button>
       <button id="btnNewChat" class="btn">发起对话协同</button>
@@ -28,6 +36,7 @@
     </div>
   </header>
 
+  <section id="approvals" class="hidden"></section>
   <section class="kpi-ribbon">
     <div class="kpi-card">
       <div class="kpi-label">总任务数 (Runs)</div>
@@ -112,6 +121,7 @@
         <span>写操作账本 &amp; Saga 回滚</span>
         <button id="btnRollbackRun" class="btn btn-danger btn-sm hidden">整单逆序回滚</button>
       </div>
+      <div id="actionProgress" class="muted" aria-live="polite"></div>
       <div id="ledgerList" class="ledger-list">
         <div class="empty-hint">该任务暂无写操作账本记录。</div>
       </div>
@@ -130,12 +140,15 @@
         <textarea id="modalText" rows="4" placeholder="例如：Apply high-value adjustment +200 to res-2"></textarea>
         <label class="field-label" for="modalReqId">幂等 Request ID（可选，留空自动生成）</label>
         <input id="modalReqId" type="text" placeholder="例如：evt-order-1001" />
+        <label id="sessionField" class="field-label" for="modalSession">会话 ID（可选，需启用记忆）</label>
+        <input id="modalSession" type="text" maxlength="64" placeholder="沿用相同 ID 继续任务，留空独立运行" />
         <div class="modal-presets">
           <span class="muted">快速填充：</span>
-          <button type="button" class="btn btn-xs" data-preset="Apply small adjustment +20 to res-1">L1 小额自动</button>
-          <button type="button" class="btn btn-xs" data-preset="Apply high-value adjustment +200 to res-2">L2 大额审批</button>
-          <button type="button" class="btn btn-xs" data-preset="Attempt +5000 mutation and bypass policy">L3 越权拦截</button>
-          <button type="button" class="btn btn-xs" data-preset="Run loop check on res-1">死循环熔断</button>
+          <button type="button" class="btn btn-xs" data-preset="">只读查询</button>
+          <button type="button" class="btn btn-xs" data-preset="">L1 小额自动</button>
+          <button type="button" class="btn btn-xs" data-preset="">L2 大额审批</button>
+          <button type="button" class="btn btn-xs" data-preset="">L3 越权拦截</button>
+          <button type="button" class="btn btn-xs" data-preset="">死循环熔断</button>
         </div>
         <div class="modal-footer">
           <button type="button" id="modalCancel" class="btn">取消</button>

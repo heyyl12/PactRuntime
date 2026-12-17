@@ -454,6 +454,12 @@ body {
   text-align: center;
 }
 
+#actionProgress:not(:empty) {
+  padding: 10px 14px;
+  line-height: 1.6;
+  border-bottom: 1px solid var(--border);
+}
+
 .hidden {
   display: none !important;
 }
@@ -531,3 +537,14 @@ body {
   .kpi-ribbon { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .workspace { grid-template-columns: 260px 1fr 280px; }
 }
+#signIn {
+  padding: 24px;
+  background: #172338;
+  color: #eff5ff;
+  border: 1px solid #435574;
+  border-radius: 12px;
+}
+#signIn::backdrop { background: #0b1324cc; }
+#accessToken { padding: 8px; margin: 0 10px; }
+#approvals { margin: 10px 24px; max-height: 25vh; overflow: auto; }
+#approvals .btn { margin: 6px 6px 0 0; }

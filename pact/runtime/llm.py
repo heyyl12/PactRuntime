@@ -99,6 +99,8 @@ async def _with_retry(fn, max_retries: int = 3):
 
 
 class OpenAIProvider:
+    supports_output_limit = True
+
     def __init__(
         self,
         *,
@@ -111,11 +113,15 @@ class OpenAIProvider:
         self.model = model
         self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
 
+    async def _request(self, kwargs):
+        return await _with_retry(lambda: self._client.chat.completions.create(**kwargs))
+
     async def complete(
         self,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *, output_limit: int | None = None,
     ) -> LLMResponse:
         oai_messages: list[dict[str, Any]] = []
         if system_prompt:
@@ -164,12 +170,12 @@ class OpenAIProvider:
         ]
 
         kwargs: dict[str, Any] = {"model": self.model, "messages": oai_messages}
+        if output_limit is not None:
+            kwargs["max_tokens"] = min(output_limit, 4096)
         if oai_tools:
             kwargs["tools"] = oai_tools
 
-        resp = await _with_retry(
-            lambda: self._client.chat.completions.create(**kwargs)
-        )
+        resp = await self._request(kwargs)
         choice = resp.choices[0]
         parsed_calls: list[ToolCall] = []
         for tc in choice.message.tool_calls or []:
@@ -192,6 +198,8 @@ class OpenAIProvider:
 
 
 class AnthropicProvider:
+    supports_output_limit = True
+
     def __init__(
         self,
         *,
@@ -206,11 +214,15 @@ class AnthropicProvider:
         self.max_tokens = max_tokens
         self._client = AsyncAnthropic(api_key=api_key, base_url=base_url)
 
+    async def _request(self, kwargs):
+        return await _with_retry(lambda: self._client.messages.create(**kwargs))
+
     async def complete(
         self,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *, output_limit: int | None = None,
     ) -> LLMResponse:
         anth_messages: list[dict[str, Any]] = []
         for msg in messages:
@@ -256,7 +268,7 @@ class AnthropicProvider:
         ]
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": min(self.max_tokens, output_limit or self.max_tokens),
             "messages": anth_messages,
         }
         if system_prompt:
@@ -264,7 +276,7 @@ class AnthropicProvider:
         if anth_tools:
             kwargs["tools"] = anth_tools
 
-        resp = await _with_retry(lambda: self._client.messages.create(**kwargs))
+        resp = await self._request(kwargs)
         text_parts: list[str] = []
         parsed_calls: list[ToolCall] = []
         for block in resp.content:

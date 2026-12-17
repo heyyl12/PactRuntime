@@ -46,7 +46,7 @@ class TestMcpEndToEnd(unittest.TestCase):
         async def run():
             store = SqliteStore(self.runtime_db)
             mcp = McpManager()
-            server_script = str(ROOT / "pact" / "plugins" / "mock_business_mcp.py")
+            server_script = str(ROOT / "pact" / "plugins" / "mock/server.py")
             try:
                 await mcp.connect_server(
                     "mock",

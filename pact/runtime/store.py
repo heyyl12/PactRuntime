@@ -1,6 +1,7 @@
 """SQLite durable store for runs, immutable transcript entries, action ledger, and signals."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 import threading
@@ -47,6 +48,8 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entries_run_seq ON entries(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_entries_adaptive ON entries(kind, json_extract(content_json, '$.scope'), seq)
+    WHERE kind IN ('adaptive_policy','adaptive_sample');
 
 CREATE TABLE IF NOT EXISTS action_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,9 +71,10 @@ CREATE TABLE IF NOT EXISTS action_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_ledger_run_id ON action_ledger(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_ledger_call_id ON action_ledger(run_id, call_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idem_active
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idem_active_v2
     ON action_ledger(idempotency_key)
-    WHERE idempotency_key IS NOT NULL AND status IN ('intent', 'parked', 'approved', 'committed');
+    WHERE idempotency_key IS NOT NULL AND status IN ('intent', 'parked', 'approved', 'committed', 'uncertain');
+DROP INDEX IF EXISTS idx_ledger_idem_active;
 
 CREATE TABLE IF NOT EXISTS signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,6 +132,34 @@ class SqliteStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
+
+    @contextmanager
+    def transaction(self):
+        """Compose synchronous store operations. Never await inside this block."""
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def bind_workspace(self, workspace: str | None) -> None:
+        """Keep personal and shared service data in separate SQLite files."""
+        with self.transaction():
+            self._conn.execute("CREATE TABLE IF NOT EXISTS service_workspace (name TEXT NOT NULL)")
+            row = self._conn.execute("SELECT name FROM service_workspace").fetchone()
+            if row is not None:
+                if row["name"] != workspace:
+                    raise ValueError("Runtime database belongs to another workspace")
+            elif workspace:
+                if self._conn.execute("SELECT 1 FROM runs LIMIT 1").fetchone():
+                    raise ValueError("Use a separate runtime database for a new workspace")
+                self._conn.execute("INSERT INTO service_workspace VALUES (?)", (workspace,))
 
     def close(self) -> None:
         with self._lock:
@@ -198,52 +230,45 @@ class SqliteStore:
     ) -> tuple[RunRecord, bool]:
         """Atomically create a run (deduplicating by request_id) and optional initial entry."""
         now = time.time()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if request_id is not None:
-                    existing = self._conn.execute(
-                        "SELECT * FROM runs WHERE request_id = ?", (request_id,)
-                    ).fetchone()
-                    if existing is not None:
-                        self._conn.execute("COMMIT")
-                        return self._row_to_run(existing), False
-
-                run_id = f"run_{uuid.uuid4().hex[:16]}"
-                self._conn.execute(
-                    """
-                    INSERT INTO runs (
-                        run_id, request_id, trigger_type, status,
-                        parent_run_id, notify_signal, model,
-                        metadata_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        request_id,
-                        trigger_type,
-                        parent_run_id,
-                        notify_signal,
-                        model,
-                        _dumps(metadata or {}),
-                        now,
-                        now,
-                    ),
-                )
-                if initial_user_text is not None:
-                    self._conn.execute(
-                        "INSERT INTO entries (run_id, kind, content_json, created_at) VALUES (?, 'user', ?, ?)",
-                        (run_id, _dumps({"text": initial_user_text}), now),
-                    )
-                row = self._conn.execute(
-                    "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+        with self.transaction():
+            if request_id is not None:
+                existing = self._conn.execute(
+                    "SELECT * FROM runs WHERE request_id = ?", (request_id,)
                 ).fetchone()
-                self._conn.execute("COMMIT")
-                assert row is not None
-                return self._row_to_run(row), True
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+                if existing is not None:
+                    return self._row_to_run(existing), False
+
+            run_id = f"run_{uuid.uuid4().hex[:16]}"
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, request_id, trigger_type, status,
+                    parent_run_id, notify_signal, model,
+                    metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    request_id,
+                    trigger_type,
+                    parent_run_id,
+                    notify_signal,
+                    model,
+                    _dumps(metadata or {}),
+                    now,
+                    now,
+                ),
+            )
+            if initial_user_text is not None:
+                self._conn.execute(
+                    "INSERT INTO entries (run_id, kind, content_json, created_at) VALUES (?, 'user', ?, ?)",
+                    (run_id, _dumps({"text": initial_user_text}), now),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            assert row is not None
+            return self._row_to_run(row), True
 
     def get_run(self, run_id: str) -> RunRecord | None:
         with self._lock:
@@ -264,9 +289,13 @@ class SqliteStore:
         *,
         status: RunStatus | None = None,
         trigger_type: TriggerType | None = None,
+        actor: str | None = None,
     ) -> list[RunRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if actor is not None:
+            clauses.append("json_extract(metadata_json, '$.actor') = ?")
+            params.append(actor)
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
@@ -302,57 +331,45 @@ class SqliteStore:
                 assignments.append(f"{key} = ?")
                 values.append(val)
         values.append(run_id)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    f"UPDATE runs SET {', '.join(assignments)} WHERE run_id = ?",
-                    tuple(values),
-                )
-                row = self._conn.execute(
-                    "SELECT * FROM runs WHERE run_id = ?", (run_id,)
-                ).fetchone()
-                self._conn.execute("COMMIT")
-                if row is None:
-                    raise KeyError(f"Unknown run_id: {run_id}")
-                return self._row_to_run(row)
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+        with self.transaction():
+            self._conn.execute(
+                f"UPDATE runs SET {', '.join(assignments)} WHERE run_id = ?",
+                tuple(values),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown run_id: {run_id}")
+            return self._row_to_run(row)
 
     def append_entry(
         self, run_id: str, kind: str, content: dict[str, Any]
     ) -> Entry:
         now = time.time()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self._conn.execute(
-                    "INSERT INTO entries (run_id, kind, content_json, created_at) VALUES (?, ?, ?, ?)",
-                    (run_id, kind, _dumps(content), now),
-                )
-                self._conn.execute(
-                    "UPDATE runs SET updated_at = ? WHERE run_id = ?",
-                    (now, run_id),
-                )
-                seq = cur.lastrowid
-                self._conn.execute("COMMIT")
-                return Entry(
-                    seq=seq,
-                    run_id=run_id,
-                    kind=kind,
-                    content=content,
-                    created_at=now,
-                )
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+        with self.transaction():
+            cur = self._conn.execute(
+                "INSERT INTO entries (run_id, kind, content_json, created_at) VALUES (?, ?, ?, ?)",
+                (run_id, kind, _dumps(content), now),
+            )
+            self._conn.execute(
+                "UPDATE runs SET updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            seq = cur.lastrowid
+            return Entry(
+                seq=seq,
+                run_id=run_id,
+                kind=kind,
+                content=content,
+                created_at=now,
+            )
 
-    def list_entries(self, run_id: str) -> list[Entry]:
+    def list_entries(self, run_id: str, *, after: int = 0) -> list[Entry]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM entries WHERE run_id = ? ORDER BY seq ASC",
-                (run_id,),
+                "SELECT * FROM entries WHERE run_id = ? AND seq > ? ORDER BY seq ASC",
+                (run_id, after),
             ).fetchall()
             return [self._row_to_entry(r) for r in rows]
 
@@ -370,37 +387,40 @@ class SqliteStore:
         status: str = "intent",
     ) -> int:
         now = time.time()
+        with self.transaction():
+            cur = self._conn.execute(
+                """
+                INSERT INTO action_ledger (
+                    run_id, call_id, tool_name, idempotency_key, risk_level,
+                    args_json, dry_run_diff_json, before_snapshot_json,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    call_id,
+                    tool_name,
+                    idempotency_key,
+                    risk_level,
+                    _dumps(args),
+                    None if dry_run_diff is None else _dumps(dry_run_diff),
+                    None if before_snapshot is None else _dumps(before_snapshot),
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            action_id = int(cur.lastrowid)
+            return action_id
+
+    def active_action(self, key: str) -> dict[str, Any] | None:
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO action_ledger (
-                        run_id, call_id, tool_name, idempotency_key, risk_level,
-                        args_json, dry_run_diff_json, before_snapshot_json,
-                        status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        call_id,
-                        tool_name,
-                        idempotency_key,
-                        risk_level,
-                        _dumps(args),
-                        None if dry_run_diff is None else _dumps(dry_run_diff),
-                        None if before_snapshot is None else _dumps(before_snapshot),
-                        status,
-                        now,
-                        now,
-                    ),
-                )
-                action_id = int(cur.lastrowid)
-                self._conn.execute("COMMIT")
-                return action_id
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+            row = self._conn.execute(
+                """SELECT * FROM action_ledger WHERE idempotency_key = ?
+                   AND status IN ('intent','parked','approved','committed','uncertain')""",
+                (key,),
+            ).fetchone()
+            return self._row_to_action(row) if row else None
 
     def find_committed_by_idempotency_key(
         self, idempotency_key: str
@@ -460,17 +480,11 @@ class SqliteStore:
             assignments.append("comp_args_json = ?")
             values.append(_dumps(comp_args))
         values.append(action_id)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    f"UPDATE action_ledger SET {', '.join(assignments)} WHERE id = ?",
-                    tuple(values),
-                )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+        with self.transaction():
+            self._conn.execute(
+                f"UPDATE action_ledger SET {', '.join(assignments)} WHERE id = ?",
+                tuple(values),
+            )
 
     def list_actions(
         self,
@@ -497,38 +511,29 @@ class SqliteStore:
         self, run_id: str, signal_key: str, payload: dict[str, Any]
     ) -> Literal["delivered", "duplicate", "closed", "not_found"]:
         now = time.time()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self.transaction():
+            run_row = self._conn.execute(
+                "SELECT status FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if run_row is None:
+                return "not_found"
+            if run_row["status"] in TERMINAL_STATUSES:
+                return "closed"
             try:
-                run_row = self._conn.execute(
-                    "SELECT status FROM runs WHERE run_id = ?", (run_id,)
-                ).fetchone()
-                if run_row is None:
-                    self._conn.execute("COMMIT")
-                    return "not_found"
-                if run_row["status"] in TERMINAL_STATUSES:
-                    self._conn.execute("COMMIT")
-                    return "closed"
-                try:
-                    self._conn.execute(
-                        """
-                        INSERT INTO signals (run_id, signal_key, payload_json, consumed, created_at)
-                        VALUES (?, ?, ?, 0, ?)
-                        """,
-                        (run_id, signal_key, _dumps(payload), now),
-                    )
-                except sqlite3.IntegrityError:
-                    self._conn.execute("COMMIT")
-                    return "duplicate"
                 self._conn.execute(
-                    "UPDATE runs SET updated_at = ? WHERE run_id = ?",
-                    (now, run_id),
+                    """
+                    INSERT INTO signals (run_id, signal_key, payload_json, consumed, created_at)
+                    VALUES (?, ?, ?, 0, ?)
+                    """,
+                    (run_id, signal_key, _dumps(payload), now),
                 )
-                self._conn.execute("COMMIT")
-                return "delivered"
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+            except sqlite3.IntegrityError:
+                return "duplicate"
+            self._conn.execute(
+                "UPDATE runs SET updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            return "delivered"
 
     def consume_signal(
         self,
@@ -539,32 +544,68 @@ class SqliteStore:
         now_ts: float | None = None,
     ) -> dict[str, Any] | None:
         now = time.time() if now_ts is None else now_ts
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._conn.execute(
-                    """
-                    SELECT id, payload_json FROM signals
-                    WHERE run_id = ? AND signal_key = ? AND consumed = 0
-                    LIMIT 1
-                    """,
-                    (run_id, signal_key),
-                ).fetchone()
-                if row is not None:
-                    self._conn.execute(
-                        "UPDATE signals SET consumed = 1 WHERE id = ?",
-                        (row["id"],),
-                    )
-                    self._conn.execute("COMMIT")
-                    return {"kind": "value", "value": _loads(row["payload_json"], {})}
-                if deadline_ts is not None and now >= deadline_ts:
-                    self._conn.execute("COMMIT")
-                    return {"kind": "expired"}
-                self._conn.execute("COMMIT")
+        with self.transaction():
+            row = self._conn.execute(
+                """
+                SELECT id, payload_json, created_at FROM signals
+                WHERE run_id = ? AND signal_key = ? AND consumed = 0
+                LIMIT 1
+                """,
+                (run_id, signal_key),
+            ).fetchone()
+            if row is not None and (deadline_ts is None or row["created_at"] <= deadline_ts):
+                self._conn.execute(
+                    "UPDATE signals SET consumed = 1 WHERE id = ?",
+                    (row["id"],),
+                )
+                return {"kind": "value", "value": _loads(row["payload_json"], {})}
+            if deadline_ts is not None and now >= deadline_ts:
+                return {"kind": "expired"}
+            return None
+
+    def resume_parked_run(self, run_id: str, now_ts: float | None = None) -> RunRecord | None:
+        """Consume and apply a decision together, so either both survive or neither does."""
+        with self.transaction():
+            run = self.get_run(run_id)
+            if not run or run.status != "parked" or not run.parked_signal_key:
                 return None
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+            signal = self.consume_signal(run_id, run.parked_signal_key,
+                                         deadline_ts=run.parked_deadline_ts, now_ts=now_ts)
+            if signal is None:
+                return None
+            meta = run.parked_payload or {}
+            expired = signal["kind"] == "expired"
+            value = signal.get("value", {})
+            status, error = "running", None
+            if meta.get("kind") == "turn_park":
+                if expired or value.get("action") == "halt" or value.get("approved") is False:
+                    status = "halted"
+                    error = "parked_turn_expired" if expired else value.get("reason", "halted_by_reviewer")
+                elif instruction := value.get("instruction") or value.get("message"):
+                    self.append_entry(run_id, "user", {"text": str(instruction)})
+            elif meta.get("reason") == "waiting_for_child":
+                self.append_entry(run_id, "child_result", {"expired": expired, "result": value})
+            else:
+                cid, name = meta["call_id"], meta["tool_name"]
+                approved = value.get("approved", value.get("decision") == "approve") is True
+                if approved and not expired:
+                    decision = "approved"
+                    self.append_entry(run_id, "approval_granted", {
+                        "call_id": cid, "tool_name": name, "operator": value.get("operator", "anonymous"),
+                    })
+                else:
+                    decision = "expired" if expired else "rejected"
+                    reason = value.get("reason") or "Denied by human reviewer"
+                    self.append_entry(run_id, "tool_result", {
+                        "call_id": cid, "name": name, "is_error": True,
+                        "output": "Approval request expired before decision." if expired
+                        else f"Action rejected by reviewer: {reason}",
+                    })
+                row = self.find_action_by_call_id(run_id, cid)
+                if row and row["status"] == "parked":
+                    self.update_action(row["id"], status=decision)
+            return self.update_run(run_id, status=status, error=error, parked_signal_key=None,
+                                   parked_deadline_ts=None, parked_payload=None)
 
     def list_resumable_runs(self, now_ts: float | None = None) -> list[RunRecord]:
         now = time.time() if now_ts is None else now_ts
@@ -591,34 +632,69 @@ class SqliteStore:
             ).fetchall()
             return [self._row_to_run(r) for r in rows]
 
-    def get_metrics(self) -> dict[str, Any]:
+    def recent_observations(self, kind: str, scope: str, limit: int) -> list[dict]:
+        """Use the latest correction per task. A repeated callback cannot grow the sample."""
         with self._lock:
-            total_runs = self._conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
-            status_rows = self._conn.execute(
+            rows = self._conn.execute("""
+                SELECT content_json FROM entries WHERE seq IN (
+                    SELECT max(seq) FROM entries WHERE kind IN ('adaptive_policy','adaptive_sample')
+                    AND kind=? AND json_extract(content_json, '$.scope')=?
+                    GROUP BY run_id ORDER BY max(seq) DESC LIMIT ?
+                ) ORDER BY seq DESC
+            """, (kind, scope, limit)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def run_revisions(self, workspace: str | None, actor: str | None, since: float = 0):
+        """Include late feedback, compensations and trace updates, even after completion."""
+        with self._lock:
+            return self._conn.execute("""
+                SELECT r.run_id, max(r.updated_at,
+                    coalesce((SELECT max(updated_at) FROM action_ledger WHERE run_id=r.run_id),0),
+                    coalesce((SELECT max(created_at) FROM spans WHERE run_id=r.run_id),0)
+                ) AS changed
+                FROM runs r WHERE r.status NOT IN ('queued','running')
+                AND json_extract(metadata_json,'$.workspace') IS ?
+                AND json_extract(metadata_json,'$.actor') IS ?
+                AND changed >= ? ORDER BY changed DESC, r.run_id
+            """, (workspace, actor, since)).fetchall()
+
+    def get_metrics(self, actor: str | None = None) -> dict[str, Any]:
+        def query(sql):
+            if actor is None:
+                return self._conn.execute(sql)
+            return self._conn.execute("""
+                WITH runs AS (SELECT * FROM main.runs WHERE json_extract(metadata_json,'$.actor')=?),
+                entries AS (SELECT * FROM main.entries WHERE run_id IN (SELECT run_id FROM runs)),
+                action_ledger AS (SELECT * FROM main.action_ledger WHERE run_id IN (SELECT run_id FROM runs))
+            """ + sql, (actor,))
+
+        with self._lock:
+            total_runs = query("SELECT COUNT(*) FROM runs").fetchone()[0]
+            status_rows = query(
                 "SELECT status, COUNT(*) AS cnt FROM runs GROUP BY status"
             ).fetchall()
             by_status = {r["status"]: r["cnt"] for r in status_rows}
-            trigger_rows = self._conn.execute(
+            trigger_rows = query(
                 "SELECT trigger_type, COUNT(*) AS cnt FROM runs GROUP BY trigger_type"
             ).fetchall()
             by_trigger = {r["trigger_type"]: r["cnt"] for r in trigger_rows}
 
-            tok_row = self._conn.execute(
+            tok_row = query(
                 "SELECT COALESCE(SUM(input_tokens), 0) AS inp, COALESCE(SUM(output_tokens), 0) AS out FROM runs"
             ).fetchone()
-            policy_blocks = self._conn.execute(
+            policy_blocks = query(
                 "SELECT COUNT(*) FROM entries WHERE kind = 'policy_block'"
             ).fetchone()[0]
-            breaker_events = self._conn.execute(
+            breaker_events = query(
                 "SELECT COUNT(*) FROM entries WHERE kind = 'breaker'"
             ).fetchone()[0]
 
-            action_rows = self._conn.execute(
+            action_rows = query(
                 "SELECT status, COUNT(*) AS cnt FROM action_ledger GROUP BY status"
             ).fetchall()
             actions_by_status = {r["status"]: r["cnt"] for r in action_rows}
 
-            auto_closed = self._conn.execute(
+            auto_closed = query(
                 """
                 SELECT COUNT(*) FROM runs r
                 WHERE r.status = 'completed'
@@ -693,7 +769,6 @@ class SqliteStore:
                     now,
                 ),
             )
-            self._conn.commit()
 
     def _row_to_span(self, row: sqlite3.Row) -> dict[str, Any]:
         return {

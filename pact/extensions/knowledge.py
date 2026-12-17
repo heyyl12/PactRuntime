@@ -1,4 +1,5 @@
 """Minimalist domain-isolated Skill & Knowledge Base extension (SQLite FTS5 + CJK scoring)."""
+
 from __future__ import annotations
 
 import re
@@ -7,6 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pact.access import Access
+from pact.catalog import tokenize_mixed
+from pact.runtime.projection import request_usage, wire_size
 from pact.runtime.types import BaseExtension, RunContext, ToolDef, ToolResult
 
 
@@ -41,9 +45,7 @@ def _parse_skill_md(path: Path) -> SkillDoc:
                 key = k.strip().lower()
                 val = v.strip().strip('"').strip("'")
                 if key == "triggers":
-                    meta[key] = [
-                        item.strip() for item in re.split(r"[,，|]", val) if item.strip()
-                    ]
+                    meta[key] = [item.strip() for item in re.split(r"[,，|]", val) if item.strip()]
                 else:
                     meta[key] = val
     return SkillDoc(
@@ -61,7 +63,7 @@ def _split_markdown_chunks(path: Path) -> list[KnowledgeChunk]:
     current_title = path.stem
     buf: list[str] = []
     for line in text.splitlines():
-        if line.startswith("## ") or line.startswith("# "):
+        if line.startswith(("## ", "# ")):
             content = "\n".join(buf).strip()
             if content:
                 chunks.append(
@@ -73,24 +75,8 @@ def _split_markdown_chunks(path: Path) -> list[KnowledgeChunk]:
             buf.append(line)
     tail = "\n".join(buf).strip()
     if tail:
-        chunks.append(
-            KnowledgeChunk(doc_name=path.name, section=current_title, text=tail)
-        )
+        chunks.append(KnowledgeChunk(doc_name=path.name, section=current_title, text=tail))
     return chunks
-
-
-def _tokenize_mixed(text: str) -> list[str]:
-    lower = text.lower()
-    ascii_words = re.findall(r"[a-z0-9_]+", lower)
-    cjk_runs = re.findall(r"[\u4e00-\u9fff]+", lower)
-    cjk_tokens: list[str] = []
-    for run in cjk_runs:
-        if len(run) == 1:
-            cjk_tokens.append(run)
-        else:
-            cjk_tokens.append(run)
-            cjk_tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
-    return ascii_words + cjk_tokens
 
 
 class KnowledgeExtension(BaseExtension):
@@ -102,11 +88,19 @@ class KnowledgeExtension(BaseExtension):
         self,
         *,
         domain: str,
+        access: Access | None = None,
         skills_dir: str | Path | None = None,
         knowledge_dir: str | Path | None = None,
         max_injected_skills: int = 1,
+        catalog_size: int = 5,
+        skill_chars: int = 1600,
     ) -> None:
+        if catalog_size < 1 or max_injected_skills < 0 or skill_chars < 128:
+            raise ValueError("Invalid skill limits")
         self.domain = domain
+        self.access = access
+        self.catalog_size = catalog_size
+        self.skill_chars = skill_chars
         self.max_injected_skills = max_injected_skills
         self.skills: dict[str, SkillDoc] = {}
         self.chunks: list[KnowledgeChunk] = []
@@ -147,11 +141,14 @@ class KnowledgeExtension(BaseExtension):
             ),
             ToolDef(
                 name="load_skill",
-                description=f"Load a {self.domain} standard operating procedure (SOP) skill by name.",
+                description=f"Find {self.domain} SOPs by query, or read a skill_name page at offset.",
                 input_schema={
                     "type": "object",
-                    "properties": {"skill_name": {"type": "string"}},
-                    "required": ["skill_name"],
+                    "properties": {
+                        "skill_name": {"type": "string"},
+                        "query": {"type": "string", "maxLength": 256},
+                        "offset": {"type": "integer", "minimum": 0},
+                    },
                 },
                 handler=self._handle_load_skill,
                 replay="safe",
@@ -162,14 +159,15 @@ class KnowledgeExtension(BaseExtension):
     def _init_index(self) -> None:
         if not self.chunks:
             return
-        conn = sqlite3.connect(":memory:")
+        # Created on the service thread and read on its dedicated worker loop.
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._fts_conn = conn
         try:
             conn.execute(
                 "CREATE VIRTUAL TABLE kb_fts USING fts5(chunk_id UNINDEXED, doc_name, section, body, tokens)"
             )
             for idx, ch in enumerate(self.chunks):
-                tok_str = " ".join(_tokenize_mixed(f"{ch.section} {ch.text}"))
+                tok_str = " ".join(tokenize_mixed(f"{ch.section} {ch.text}"))
                 conn.execute(
                     "INSERT INTO kb_fts(chunk_id, doc_name, section, body, tokens) VALUES (?, ?, ?, ?, ?)",
                     (idx, ch.doc_name, ch.section, ch.text, tok_str),
@@ -183,57 +181,73 @@ class KnowledgeExtension(BaseExtension):
             self._fts_conn.close()
             self._fts_conn = None
 
-    def _score_skill(self, skill: SkillDoc, query: str) -> int:
-        q_lower = query.lower()
-        score = 0
-        for trig in skill.triggers:
-            t = trig.lower()
-            if t and t in q_lower:
-                score += 5
-        haystack = f"{skill.name} {skill.description} {' '.join(skill.triggers)}".lower()
-        for tok in _tokenize_mixed(q_lower):
-            if len(tok) >= 2 and tok in haystack:
-                score += 1
-        return score
+    def _ranked(self, query: str) -> list[tuple[int, SkillDoc]]:
+        query = query.lower()
+        tokens = {t for t in tokenize_mixed(query) if len(t) >= 2}
+
+        def score(skill: SkillDoc) -> int:
+            text = f"{skill.name} {skill.description} {' '.join(skill.triggers)}".lower()
+            return (
+                1000 * (skill.name.lower() in tokens)
+                + 5 * sum(t.lower() in query for t in skill.triggers)
+                + sum(t in text for t in tokens)
+            )
+
+        ranked = sorted(((score(s), s) for s in self.skills.values()), key=lambda p: -p[0])
+        return ranked[: self.catalog_size]
+
+    @staticmethod
+    def _catalog(ranked: list[tuple[int, SkillDoc]]) -> str:
+        return ", ".join(f"{s.name[:96]} ({s.description[:100]})" for _, s in ranked)
 
     def prompt_sections(self, ctx: RunContext) -> list[str]:
         if not self.skills and not self.chunks:
             return []
-        last_user = ""
-        for e in reversed(ctx.entries):
-            if e.kind == "user":
-                last_user = str(e.content.get("text") or "")
-                break
-
+        owner = self.access.owner(ctx.run) if self.access else None
+        if self.access and not owner:
+            return []
+        visible = {t["name"] for t in ctx.view.tools}
         lines: list[str] = [f"[Domain Context: {self.domain}]"]
-        if self.chunks:
+        if self.chunks and (not owner or "search_knowledge" in visible):
             lines.append(
                 "- Use `search_knowledge(query)` to verify domain thresholds, exclusions, and compliance rules when needed."
             )
-        if self.skills:
-            catalog = ", ".join(
-                f"{s.name} ({s.description})" if s.description else s.name
-                for s in self.skills.values()
-            )
-            lines.append(f"- Available SOP skills (load via `load_skill`): {catalog}")
+        if self.skills and (not owner or "load_skill" in visible):
+            ranked = self._ranked(ctx.query)
+            if owner:
+                ranked = [(score, s) for score, s in ranked
+                          if owner.allows("load_skill", {"skill_name": s.name})]
+                if not ranked:
+                    return []
+            # Reduce optional material first. Leave room for the input and tool replies.
+            budget = None
+            if ctx.view.input_limit:
+                free = ctx.view.input_limit - request_usage(ctx.view, [])["estimated_input"]
+                budget = max(0, min(ctx.view.input_limit // 4, free - wire_size(ctx.query) - 512))
+                while ranked and wire_size(self._catalog(ranked)) + 160 > budget:
+                    ranked.pop()
+                if not ranked:
+                    return []
+            lines.append(f"- SOPs (use load_skill with query for more): {self._catalog(ranked)}")
+            remaining = self.skill_chars
+            for score, s in ranked[: self.max_injected_skills]:
+                if (not score and len(self.skills) > 1) or remaining <= 0:
+                    break
+                body = s.body[:remaining]
+                remaining -= len(body)
+                if len(body) < len(s.body):
+                    body += f"\n[Partial SOP. Continue with load_skill(skill_name={s.name}, offset={len(body)})]"
+                section = f"\n[Matched SOP Skill: {s.name}]\n{body}"
+                if budget is not None and wire_size("\n".join([*lines, section])) > budget:
+                    break
+                lines.append(section)
 
-            ranked = sorted(
-                ((self._score_skill(s, last_user), s) for s in self.skills.values()),
-                key=lambda item: item[0],
-                reverse=True,
-            )
-            injected = [s for sc, s in ranked[: self.max_injected_skills] if sc > 0]
-            if not injected and len(self.skills) == 1:
-                injected = [next(iter(self.skills.values()))]
-            for s in injected:
-                lines.append(f"\n[Matched SOP Skill: {s.name}]\n{s.body}")
-
-        return ["\n".join(lines)]
+        return ["\n".join(lines)] if len(lines) > 1 else []
 
     def search_chunks(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
         if not self.chunks:
             return []
-        q_tokens = list(dict.fromkeys(_tokenize_mixed(query)))
+        q_tokens = list(dict.fromkeys(tokenize_mixed(query)))
         if not q_tokens:
             return []
         q_lower = query.lower().strip()
@@ -284,9 +298,7 @@ class KnowledgeExtension(BaseExtension):
                 structured={"domain": self.domain, "hits": []},
                 details={"domain": self.domain, "hit_count": 0},
             )
-        rendered = "\n\n".join(
-            f"[{h['doc_name']} · {h['section']}]\n{h['content']}" for h in hits
-        )
+        rendered = "\n\n".join(f"[{h['doc_name']} · {h['section']}]\n{h['content']}" for h in hits)
         return ToolResult(
             output=rendered,
             structured={"domain": self.domain, "hits": hits},
@@ -294,15 +306,31 @@ class KnowledgeExtension(BaseExtension):
         )
 
     def _handle_load_skill(self, args: dict[str, Any]) -> ToolResult:
-        name = str(args["skill_name"])
+        if "query" in args and "skill_name" in args:
+            return ToolResult("Specify either query or skill_name", is_error=True)
+        if "query" in args:
+            matches = [p for p in self._ranked(args["query"]) if p[0]]
+            return ToolResult(
+                self._catalog(matches) or "No matching SOPs.",
+                structured={"matches": [s.name for _, s in matches]},
+            )
+        name = str(args.get("skill_name", ""))
         skill = self.skills.get(name)
         if skill is None:
             return ToolResult(
                 output=f"Skill '{name}' not found in domain '{self.domain}'.",
                 is_error=True,
             )
+        start = args.get("offset", 0)
+        body = skill.body[start : start + self.skill_chars]
+        more = start + len(body) if start + len(body) < len(skill.body) else None
         return ToolResult(
-            output=skill.body,
-            structured={"domain": self.domain, "name": skill.name, "description": skill.description},
+            output=body + (f"\n[Next offset={more}]" if more else ""),
+            structured={
+                "domain": self.domain,
+                "name": skill.name,
+                "description": skill.description,
+                "next_offset": more,
+            },
             details={"domain": self.domain, "path": skill.path},
         )

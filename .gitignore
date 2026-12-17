@@ -8,3 +8,9 @@ __pycache__/
 .venv/
 .pact/
 data/
+evals/reports/*.log
+evals/reports/latest/
+evals/reports/latest-*/
+evals/reports/tau/
+.ruff_cache/
+*.egg-info/

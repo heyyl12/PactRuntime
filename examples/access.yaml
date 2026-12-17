@@ -1,0 +1,15 @@
+# One workspace per service and database directory. Provide independent tokens via environment.
+workspace: operations
+users:
+  alice:
+    token_env: PACT_ALICE_TOKEN
+    permissions: [submit, approve, rollback]
+    tools:
+      mcp__mock__get_resource: {resource_id: [res-1, res-2]}
+      mcp__mock__apply_mutation: {resource_id: [res-1, res-2]}
+  bob:
+    token_env: PACT_BOB_TOKEN
+    permissions: [submit, approve]
+    tools:
+      mcp__mock__get_resource: {resource_id: [res-2]}
+      mcp__mock__apply_mutation: {resource_id: [res-2]}

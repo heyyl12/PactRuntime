@@ -8,13 +8,13 @@ from typing import Any
 from pact.runtime.types import (
     Allow,
     BaseExtension,
-    Block,
+    Block, Continue, End,
     HookDecision,
-    Park,
     ParkDecision,
     RunContext,
     ShortCircuit,
     ToolCall,
+    ToolDef,
     ToolResult,
 )
 
@@ -48,159 +48,134 @@ class SagaExtension(BaseExtension):
         self,
         *,
         idempotency_scope: str = "global",
+        compensate_on_failure: bool = False,
         idempotency_fields_by_tool: dict[str, list[str]] | None = None,
     ) -> None:
+        self.compensate_on_failure = compensate_on_failure
         self.idempotency_scope = idempotency_scope
         self.idempotency_fields_by_tool = idempotency_fields_by_tool or {}
 
-    def _is_tracked_mutation(self, ctx: RunContext, call: ToolCall) -> bool:
-        tool = ctx.engine.get_tool(call.name)
-        if call.args.get("dry_run") is True and tool is not None and tool.dry_run_supported:
-            return False
-        meta = ctx.state.get("tool_meta", {}).get(call.call_id, {})
-        risk = meta.get("risk_level", tool.risk_hint if tool else "L0")
-        action = meta.get("effective_action", "allow")
-        return bool(
-            risk in ("L1", "L2")
-            or action in ("allow_audited", "require_approval")
-            or (tool is not None and (tool.replay == "idempotent" or tool.dry_run_supported or tool.compensate_tool))
+    def tool_allowed(self, ctx: RunContext, tool: ToolDef) -> bool:
+        # Automatic rollback owns its inverse operations. A model-issued inverse
+        # would create a second write with no compensation of its own.
+        if not self.compensate_on_failure:
+            return True
+        if "saga_inverses" not in ctx.state:
+            ctx.state["saga_inverses"] = {
+                t.compensate_tool for t in ctx.engine.all_tools() if t.compensate_tool and t.compensate_tool != t.name
+            }
+        return tool.name not in ctx.state["saga_inverses"]
+
+    async def before_model(self, ctx: RunContext) -> Continue | End:
+        """Optional all-or-compensate mode for a single workflow per run."""
+        if ctx.store.list_actions(ctx.run.run_id, status="uncertain"):
+            return End("action_outcome_unknown", status="halted")
+        if not self.compensate_on_failure:
+            return Continue()
+        rows = ctx.store.list_actions(ctx.run.run_id)
+        if not any(row["status"] == "failed" for row in rows):
+            return Continue()
+        if not any(row["status"] in ("committed", "rolled_back", "rollback_failed") for row in rows):
+            return End("action_failed", status="failed")
+        result = await rollback_run(ctx.engine, ctx.run.run_id, finalize=False)
+        if not result["all_ok"]:
+            return End("compensation_failed", status="failed")
+        return End(status="rolled_back")
+
+    # Ledger reservation runs only after all policy and budget checks.
+    async def prepare_write(self, ctx: RunContext, call: ToolCall) -> HookDecision:
+        if ctx.store.list_actions(ctx.run.run_id, status="uncertain"):
+            return Block(reason="Earlier write outcome unknown; reconcile before continuing")
+        if self.compensate_on_failure and ctx.store.list_actions(ctx.run.run_id, status="failed"):
+            return Block(reason="Earlier write failed; workflow stopped")
+        plan = ctx.execution
+        scope = plan.idempotency_scope or self.idempotency_scope
+        key = compute_idempotency_key(
+            call.name, call.args,
+            fields=plan.idempotency_fields or self.idempotency_fields_by_tool.get(call.name),
+            scope_prefix=ctx.run.run_id if scope == "run" else "global",
         )
+        prior = ctx.store.active_action(key)
+        if prior and prior["status"] == "committed":
+            return self._duplicate(ctx, prior, call)
+        preview = plan.approval
+        diff = before = None
+        if preview:
+            tool = ctx.engine.get_tool(call.name)
+            if tool and tool.dry_run_supported:
+                try:
+                    dry = await ctx.engine._invoke_tool_handler(tool, {**call.args, "dry_run": True})
+                except Exception as exc:
+                    return Block(reason=f"Dry-run preview failed: {exc}")
+                if dry.is_error:
+                    return Block(reason=f"Dry-run preview failed: {dry.output}")
+                diff = dry.structured if dry.structured is not None else dry.output
+                before = (dry.details or {}).get("before_snapshot")
+                if before is None and isinstance(diff, dict):
+                    before = diff.get("before")
+            if plan.require_dry_run and not diff:
+                return Block(reason="Required dry-run preview unavailable")
+            preview.payload.update(diff=diff, before_snapshot=before)
 
-    async def before_tool(self, ctx: RunContext, call: ToolCall) -> HookDecision:
-        if not self._is_tracked_mutation(ctx, call):
-            return Allow()
-
-        tool = ctx.engine.get_tool(call.name)
-        meta = ctx.state.get("tool_meta", {}).get(call.call_id, {})
-        risk_level = meta.get("risk_level", tool.risk_hint if tool else "L1")
-        fields = meta.get("idempotency_fields") or self.idempotency_fields_by_tool.get(
-            call.name
-        )
-        scope = meta.get("idempotency_scope") or self.idempotency_scope
-        scope_prefix = ctx.run.run_id if scope == "run" else "global"
-        idem_key = compute_idempotency_key(
-            call.name, call.args, fields=fields, scope_prefix=scope_prefix
-        )
-
-        # 1. Idempotency replay check against committed ledger rows
-        committed = ctx.store.find_committed_by_idempotency_key(idem_key)
-        if committed is not None:
-            stored = committed.get("result") or {}
-            return ShortCircuit(
-                ToolResult(
-                    output=f"[IDEMPOTENT_REPLAY] {stored.get('output', '')}",
-                    structured=stored.get("structured"),
-                    details={
-                        **(stored.get("details") or {}),
-                        "idempotent_replay": True,
-                        "original_action_id": committed["id"],
-                    },
-                    is_error=bool(stored.get("is_error", False)),
-                )
-            )
-
-        # 2. Approval park with Dry-Run Before/After Diff preview
-        pending_approval = ctx.state.get("pending_approval", {}).pop(call.call_id, False)
-        if pending_approval and not ctx.engine.is_call_approved(ctx, call.call_id):
-            require_dry_run = bool(meta.get("require_dry_run", False))
-            diff: Any = None
-            before_snapshot: Any = None
-            dry_res: ToolResult | None = None
-            if tool is not None and tool.dry_run_supported:
-                dry_args = {**call.args, "dry_run": True}
-                dry_res = await ctx.engine._invoke_tool_handler(tool, dry_args)
-                diff = dry_res.structured if dry_res.structured is not None else dry_res.output
-                if isinstance(dry_res.details, dict) and "before_snapshot" in dry_res.details:
-                    before_snapshot = dry_res.details["before_snapshot"]
-                elif isinstance(dry_res.structured, dict) and "before" in dry_res.structured:
-                    before_snapshot = dry_res.structured["before"]
-
-            if require_dry_run:
-                if tool is None or not tool.dry_run_supported:
-                    return Block(
-                        reason=(
-                            f"Policy requires dry_run preview for '{call.name}', "
-                            "but tool does not support dry_run"
-                        ),
-                        details={"tier": "L3", "require_dry_run": True},
-                    )
-                if dry_res is None or dry_res.is_error or diff is None:
-                    return Block(
-                        reason=(
-                            f"Dry-run preview failed for '{call.name}'; "
-                            "approval blocked (fail-closed)"
-                        ),
-                        details={
-                            "tier": "L3",
-                            "require_dry_run": True,
-                            "dry_run_error": dry_res.output if dry_res else "missing_diff",
-                        },
-                    )
-
-            existing = ctx.store.find_action_by_call_id(ctx.run.run_id, call.call_id)
-            if existing is None:
-                ctx.store.record_action_intent(
-                    ctx.run.run_id,
-                    call.call_id,
-                    call.name,
-                    idem_key,
-                    risk_level,
-                    call.args,
-                    dry_run_diff=diff,
-                    before_snapshot=before_snapshot,
-                    status="parked",
-                )
+        # Recheck under a write transaction after any asynchronous preview.
+        with ctx.store.transaction():
+            prior = ctx.store.active_action(key)
+            if prior:
+                if (prior["run_id"], prior["call_id"]) != (ctx.run.run_id, call.call_id) or prior["status"] in ("committed", "uncertain"):
+                    return self._duplicate(ctx, prior, call)
+                if prior["args"] != call.args or prior["tool_name"] != call.name:
+                    return Block(reason="Persisted action arguments changed")
+                if not preview and prior["status"] == "parked":
+                    return Block(reason="Action is still waiting for approval")
+                action_id = prior["id"]
+                ctx.store.update_action(action_id, status="parked" if preview else "intent",
+                                        dry_run_diff=diff, before_snapshot=before)
             else:
-                ctx.store.update_action(
-                    existing["id"],
-                    status="parked",
-                    dry_run_diff=diff,
-                    before_snapshot=before_snapshot,
+                action_id = ctx.store.record_action_intent(
+                    ctx.run.run_id, call.call_id, call.name, key, plan.risk, call.args,
+                    dry_run_diff=diff, before_snapshot=before, status="parked" if preview else "intent",
                 )
-
-            return ParkDecision(
-                Park(
-                    signal_key=f"approval:{call.call_id}",
-                    reason="approval_required",
-                    payload={
-                        "call_id": call.call_id,
-                        "tool": call.name,
-                        "args": call.args,
-                        "risk": risk_level,
-                        "diff": diff,
-                        "before_snapshot": before_snapshot,
-                    },
-                )
-            )
-
-        # 3. Record durable intent BEFORE invoking handler
-        existing = ctx.store.find_action_by_call_id(ctx.run.run_id, call.call_id)
-        if existing is not None and existing["status"] in ("parked", "approved"):
-            ctx.store.update_action(existing["id"], status="intent")
-            action_id = existing["id"]
-        else:
-            action_id = ctx.store.record_action_intent(
-                ctx.run.run_id,
-                call.call_id,
-                call.name,
-                idem_key,
-                risk_level,
-                call.args,
-                status="intent",
-            )
-        ctx.state.setdefault("active_action_ids", {})[call.call_id] = action_id
+            if preview:
+                return ParkDecision(preview)
+            plan.action_id = action_id
         return Allow()
+
+    @staticmethod
+    def _duplicate(ctx: RunContext, row: dict, call: ToolCall) -> ShortCircuit:
+        # Retain business-wide deduplication without sharing another user's receipt.
+        actor = ctx.run.metadata.get("actor")
+        if actor and row["run_id"] != ctx.run.run_id:
+            original = ctx.store.get_run(row["run_id"])
+            if not original or original.metadata.get("actor") != actor:
+                return ShortCircuit(ToolResult("Action already reserved by another run.", is_error=True))
+        if row["status"] != "committed":
+            return ShortCircuit(ToolResult(
+                output=f"Action already reserved ({row['status']}); check the original run.",
+                details={"original_action_id": row["id"], "status": row["status"]}, is_error=True,
+            ))
+        if row["args"] != call.args:
+            return ShortCircuit(ToolResult(
+                output="Idempotency key conflicts with different arguments.", is_error=True,
+                details={"original_action_id": row["id"], "status": "conflict"},
+            ))
+        result = row["result"] or {}
+        return ShortCircuit(ToolResult(
+            output=f"[IDEMPOTENT_REPLAY] {result.get('output', '')}",
+            structured=result.get("structured"),
+            details={**(result.get("details") or {}), "idempotent_replay": True,
+                     "original_action_id": row["id"]},
+        ))
 
     async def after_tool(
         self, ctx: RunContext, call: ToolCall, result: ToolResult
     ) -> None:
-        action_id = ctx.state.get("active_action_ids", {}).pop(call.call_id, None)
+        action_id = ctx.execution.action_id
         if action_id is None:
             return
         if result.is_error:
             ctx.store.update_action(
                 action_id,
-                status="failed",
+                status="uncertain" if (result.details or {}).get("uncertain") else "failed",
                 result={
                     "output": result.output,
                     "structured": result.structured,
@@ -210,7 +185,31 @@ class SagaExtension(BaseExtension):
             )
             return
 
-        tool = ctx.engine.get_tool(call.name)
+        self._commit(ctx.engine, ctx.run, action_id, call.name, result)
+
+    @staticmethod
+    def reconcile(engine, run_id: str, call_id: str, verified: ToolResult, *, operator: str) -> None:
+        """Record a verified downstream outcome. Never invoke the external tool here."""
+        with engine.store.transaction():
+            row = engine.store.find_action_by_call_id(run_id, call_id)
+            run = engine.store.get_run(run_id)
+            if not row or row["status"] != "uncertain" or not run:
+                raise ValueError("Expected an unresolved action")
+            if not operator.strip() or (verified.details or {}).get("uncertain"):
+                raise ValueError("A reviewer and definitive outcome are required")
+            if verified.is_error:
+                engine.store.update_action(row["id"], status="failed",
+                                           result={"output": verified.output, "is_error": True})
+            else:
+                SagaExtension._commit(engine, run, row["id"], row["tool_name"], verified)
+            engine.store.append_entry(run_id, "reconciled", {
+                "call_id": call_id, "operator": operator, "applied": not verified.is_error,
+                "output": verified.output,
+            })
+
+    @staticmethod
+    def _commit(engine, run, action_id, tool_name, result):
+        tool = engine.get_tool(tool_name)
         details = result.details or {}
         structured = result.structured if isinstance(result.structured, dict) else {}
         comp_tool = (
@@ -225,24 +224,25 @@ class SagaExtension(BaseExtension):
         if before_snapshot is None:
             before_snapshot = structured.get("before")
 
-        ctx.store.update_action(
-            action_id,
-            status="committed",
-            result={
-                "output": result.output,
-                "structured": result.structured,
-                "details": result.details,
-                "is_error": False,
-            },
-            before_snapshot=before_snapshot,
-            comp_tool=comp_tool,
-            comp_args=comp_args,
-        )
-        ctx.store.update_run(ctx.run.run_id, write_count=ctx.run.write_count + 1)
+        with engine.store.transaction():
+            engine.store.update_action(
+                action_id,
+                status="committed",
+                result={
+                    "output": result.output,
+                    "structured": result.structured,
+                    "details": result.details,
+                    "is_error": False,
+                },
+                before_snapshot=before_snapshot,
+                comp_tool=comp_tool,
+                comp_args=comp_args,
+            )
+            engine.store.update_run(run.run_id, write_count=run.write_count + 1)
 
 
 async def rollback_run(
-    engine: Any, run_id: str, *, action_id: int | None = None
+    engine: Any, run_id: str, *, action_id: int | None = None, finalize: bool = True
 ) -> dict[str, Any]:
     """Execute Saga compensation in reverse commit order for a run or a single action."""
     import time
@@ -250,7 +250,8 @@ async def rollback_run(
 
     run_rec = engine.store.get_run(run_id)
     trace_id = str((run_rec.metadata.get("trace_id") if run_rec else None) or run_id)
-    actions = engine.store.list_actions(run_id, status="committed", desc=True)
+    actions = [a for a in engine.store.list_actions(run_id, desc=True)
+               if a["status"] in ("committed", "rollback_failed")]
     if action_id is not None:
         actions = [a for a in actions if a["id"] == action_id]
 
@@ -285,7 +286,9 @@ async def rollback_run(
             continue
 
         try:
-            comp_res = await engine._invoke_tool_handler(tool, comp_args)
+            comp_res = await engine._invoke_tool_handler(
+                tool, comp_args, operation_id=f"rollback:{run_id}:{act['id']}"
+            )
         except Exception as exc:
             comp_res = ToolResult(output=str(exc), is_error=True)
 
@@ -305,7 +308,7 @@ async def rollback_run(
             engine.store.update_action(
                 act["id"],
                 status="rollback_failed",
-                result={"rollback_error": comp_res.output},
+                result={**(act.get("result") or {}), "rollback_error": comp_res.output},
             )
             results.append(
                 {
@@ -317,18 +320,19 @@ async def rollback_run(
                 }
             )
         else:
-            engine.store.update_action(act["id"], status="rolled_back")
-            engine.store.append_entry(
-                run_id,
-                "rollback",
-                {
-                    "action_id": act["id"],
-                    "original_tool": act["tool_name"],
-                    "comp_tool": comp_tool,
-                    "comp_args": comp_args,
-                    "output": comp_res.output,
-                },
-            )
+            with engine.store.transaction():
+                engine.store.update_action(act["id"], status="rolled_back")
+                engine.store.append_entry(
+                    run_id,
+                    "rollback",
+                    {
+                        "action_id": act["id"],
+                        "original_tool": act["tool_name"],
+                        "comp_tool": comp_tool,
+                        "comp_args": comp_args,
+                        "output": comp_res.output,
+                    },
+                )
             results.append(
                 {
                     "action_id": act["id"],
@@ -339,7 +343,7 @@ async def rollback_run(
                 }
             )
 
-    if action_id is None and actions and all_ok:
+    if finalize and action_id is None and actions and all_ok:
         run = engine.store.update_run(run_id, status="rolled_back")
         engine._finalize_terminal(run)
 
